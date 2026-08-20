@@ -7,24 +7,19 @@
 /// enum Token {
 ///     #[token("test")]
 ///     Test,
-///
-///     #[error]
-///     Error,
 /// }
 ///
 /// logos_nom_bridge::token_parser!(token: Token);
 /// ```
 ///
-/// You can use your own error type:
+/// You can use your own error type. Since `logos-nom-bridge` v0.2, `nom`'s [`nom::Parser`]
+/// trait requires the error type to implement [`nom::error::ParseError`]:
 ///
 /// ```
 /// # #[derive(Clone, Debug, PartialEq, Eq, logos::Logos)]
 /// # enum Token {
 /// #     #[token("test")]
 /// #     Test,
-/// #
-/// #     #[error]
-/// #     Error,
 /// # }
 /// #
 /// logos_nom_bridge::token_parser!(
@@ -35,6 +30,16 @@
 /// enum MyError {
 ///     WrongToken,
 /// }
+///
+/// impl<I> nom::error::ParseError<I> for MyError {
+///     fn from_error_kind(_input: I, _kind: nom::error::ErrorKind) -> Self {
+///         MyError::WrongToken
+///     }
+///
+///     fn append(_input: I, _kind: nom::error::ErrorKind, other: Self) -> Self {
+///         other
+///     }
+/// }
 /// ```
 ///
 /// It's possible to store the input and/or the expected token in the error:
@@ -44,9 +49,6 @@
 /// # enum Token {
 /// #     #[token("test")]
 /// #     Test,
-/// #
-/// #     #[error]
-/// #     Error,
 /// # }
 /// #
 /// logos_nom_bridge::token_parser!(
@@ -63,7 +65,30 @@
 ///         expected: Token,
 ///     },
 /// }
+///
+/// impl<'src> nom::error::ParseError<logos_nom_bridge::Tokens<'src, Token>> for MyError<'src> {
+///     fn from_error_kind(
+///         input: logos_nom_bridge::Tokens<'src, Token>,
+///         _kind: nom::error::ErrorKind,
+///     ) -> Self {
+///         MyError::WrongToken { input, expected: Token::Test }
+///     }
+///
+///     fn append(
+///         _input: logos_nom_bridge::Tokens<'src, Token>,
+///         _kind: nom::error::ErrorKind,
+///         other: Self,
+///     ) -> Self {
+///         other
+///     }
+/// }
 /// ```
+///
+/// ### Note on invalid tokens
+///
+/// A lexing failure at the current position (i.e. input that doesn't match any token
+/// definition) is treated the same as any other token that isn't the one that's being
+/// matched: it results in a parse error, using the same `error` expression as a mismatch.
 #[macro_export]
 macro_rules! token_parser {
     (
@@ -72,7 +97,7 @@ macro_rules! token_parser {
         $crate::token_parser!(
             token: $token_ty,
             error<'source>(input, token): ::nom::error::Error<$crate::Tokens<'source, $token_ty>> =
-                nom::error::Error::new(input, nom::error::ErrorKind::IsA),
+                ::nom::error::Error::new(input, ::nom::error::ErrorKind::IsA),
         );
     };
 
@@ -90,27 +115,30 @@ macro_rules! token_parser {
         token: $token_ty:ty,
         error<$lt:lifetime>($input:ident, $token:ident): $error_ty:ty = $error:expr $(,)?
     ) => {
-        impl<$lt> ::nom::Parser<
-            $crate::Tokens<$lt, $token_ty>,
-            &$lt str,
-            $error_ty,
-        > for $token_ty {
-            fn parse(
+        impl<$lt> ::nom::Parser<$crate::Tokens<$lt, $token_ty>> for $token_ty {
+            type Output = &$lt str;
+            type Error = $error_ty;
+
+            fn process<OM: ::nom::OutputMode>(
                 &mut self,
                 $input: $crate::Tokens<$lt, $token_ty>,
-            ) -> ::nom::IResult<
-                $crate::Tokens<$lt, $token_ty>,
-                &$lt str,
-                $error_ty,
-            > {
+            ) -> ::nom::PResult<OM, $crate::Tokens<$lt, $token_ty>, Self::Output, Self::Error>
+            {
                 match $input.peek() {
-                    ::std::option::Option::Some((__token, __s)) if __token == *self => {
-                        ::std::result::Result::Ok(($input.advance(), __s))
+                    ::core::option::Option::Some((::core::result::Result::Ok(__token), __s))
+                        if __token == *self =>
+                    {
+                        ::core::result::Result::Ok((
+                            $input.advance(),
+                            <OM::Output as ::nom::Mode>::bind(|| __s),
+                        ))
                     }
                     _ => {
                         let $token = self;
-                        ::std::result::Result::Err(::nom::Err::Error($error))
-                    },
+                        ::core::result::Result::Err(::nom::Err::Error(
+                            <OM::Error as ::nom::Mode>::bind(|| $error),
+                        ))
+                    }
                 }
             }
         }
@@ -124,12 +152,10 @@ macro_rules! token_parser {
 /// ```
 /// #[derive(Clone, Debug, PartialEq, Eq, logos::Logos)]
 /// enum Token {
-///     #[regex(r"-?[0-9]+", |lex| lex.slice().parse())]
+///     #[regex(r"-?[0-9]+", |lex| lex.slice().parse().ok())]
 ///     Number(i64),
 ///
 ///     // etc.
-/// #   #[error]
-/// #   Error,
 /// }
 ///
 /// enum Op {
@@ -149,11 +175,8 @@ macro_rules! token_parser {
 /// ```
 /// # #[derive(Clone, Debug, PartialEq, Eq, logos::Logos)]
 /// # enum Token {
-/// #     #[regex(r"-?[0-9]+", |lex| lex.slice().parse())]
+/// #     #[regex(r"-?[0-9]+", |lex| lex.slice().parse().ok())]
 /// #     Number(i64),
-/// #
-/// #     #[error]
-/// #     Error,
 /// # }
 /// #
 /// # enum Op {
@@ -178,11 +201,8 @@ macro_rules! token_parser {
 /// ```
 /// # #[derive(Clone, Debug, PartialEq, Eq, logos::Logos)]
 /// # enum Token {
-/// #     #[regex(r"-?[0-9]+", |lex| lex.slice().parse())]
+/// #     #[regex(r"-?[0-9]+", |lex| lex.slice().parse().ok())]
 /// #     Number(i64),
-/// #
-/// #     #[error]
-/// #     Error,
 /// # }
 /// #
 /// # enum Op {
@@ -243,16 +263,15 @@ macro_rules! data_variant_parser {
         pattern = $type:ident :: $variant:ident $data:tt => $res:expr;
         error = $error:expr;
     ) => {
-        fn $fn_name<$lt>($input: $crate::Tokens<$lt, $type>) -> ::nom::IResult<
-            $crate::Tokens<$lt, $type>,
-            $ok_ty,
-            $error_ty,
-        > {
+        fn $fn_name<$lt>(
+            $input: $crate::Tokens<$lt, $type>,
+        ) -> ::nom::IResult<$crate::Tokens<$lt, $type>, $ok_ty, $error_ty> {
             match $input.peek() {
-                ::std::option::Option::Some(($type::$variant $data, _)) => {
-                    Ok(($input.advance(), $res))
-                }
-                _ => ::std::result::Result::Err(::nom::Err::Error($error)),
+                ::core::option::Option::Some((
+                    ::core::result::Result::Ok($type::$variant $data),
+                    _,
+                )) => ::core::result::Result::Ok(($input.advance(), $res)),
+                _ => ::core::result::Result::Err(::nom::Err::Error($error)),
             }
         }
     };
