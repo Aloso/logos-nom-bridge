@@ -2,7 +2,7 @@
 name = "logos-nom-bridge"
 description = "Implement nom parsers using logos tokens"
 authors = ["Ludwig Stecher <ludwig.stecher@gmx.de>"]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 categories = ["parsing"]
 keywords = ["parser", "lexer", "nom", "logos"]
@@ -14,5 +14,10 @@ readme = "README.md"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-logos = "0.12.0"
-nom = "7.0.0"
+logos = "0.16.1"
+nom = "8.0.0"
+
+[features]
+default = ["std"]
+std = ["alloc", "nom/std", "logos/std"]
+alloc = ["nom/alloc"]

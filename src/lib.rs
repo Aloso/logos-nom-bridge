@@ -1,7 +1,7 @@
 //! # logos-nom-bridge
 //!
 //! A [`logos::Lexer`] wrapper than can be used as an input for
-//! [nom](https://docs.rs/nom/7.0.0/nom/index.html).
+//! [nom](https://docs.rs/nom/8.0.0/nom/index.html).
 //!
 //! ### Simple example
 //!
@@ -9,6 +9,7 @@
 //! // First, create a `logos` lexer:
 //!
 //! #[derive(Clone, Debug, PartialEq, Eq, logos::Logos)]
+//! #[logos(skip r"[ \t\n\f]+")]
 //! enum Token {
 //!     #[token("+")]
 //!     Plus,
@@ -16,12 +17,8 @@
 //!     #[token("-")]
 //!     Minus,
 //!
-//!     #[regex(r"-?[0-9]+", |lex| lex.slice().parse())]
+//!     #[regex(r"-?[0-9]+", |lex| lex.slice().parse().ok())]
 //!     Number(i64),
-//!
-//!     #[error]
-//!     #[regex(r"[ \t\n\f]+", logos::skip)]
-//!     Error,
 //! }
 //!
 //! // Then, write a nom parser that accepts a `Tokens<'_, Token>` as input:
@@ -38,11 +35,11 @@
 //! }
 //!
 //! fn parse_expression(input: Input<'_>) -> nom::IResult<Input<'_>, Op> {
-//! #   use nom::{branch::alt, combinator::map, sequence::tuple};
+//! #   use nom::{branch::alt, combinator::map, Parser};
 //! #
 //! #   fn parse_number(input: Input<'_>) -> nom::IResult<Input<'_>, Op> {
 //! #       match input.peek() {
-//! #           Some((Token::Number(n), _)) => Ok((input.advance(), Op::Number(n))),
+//! #           Some((Ok(Token::Number(n)), _)) => Ok((input.advance(), Op::Number(n))),
 //! #           _ => Err(nom::Err::Error(nom::error::Error::new(
 //! #               input,
 //! #               nom::error::ErrorKind::IsA,
@@ -53,7 +50,7 @@
 //! #
 //! #   alt((
 //! #       map(
-//! #           tuple((parse_number, alt((Token::Plus, Token::Minus)), parse_expression)),
+//! #           (parse_number, alt((Token::Plus, Token::Minus)), parse_expression),
 //! #           |(a, op, b)| {
 //! #               if op == "+" {
 //! #                   Op::Addition(Box::new((a, b)))
@@ -63,7 +60,8 @@
 //! #           },
 //! #       ),
 //! #       parse_number,
-//! #   ))(input)
+//! #   ))
+//! #   .parse(input)
 //!     // zip
 //! }
 //!
@@ -87,6 +85,22 @@
 //! )
 //! ```
 //!
+//! ## Handling of invalid tokens
+//!
+//! Since `logos` 0.13, a [`Lexer`] no longer yields tokens directly: it yields
+//! `Result<Token, Token::Error>`, so that lexing failures (characters that don't match any
+//! token definition) are reported instead of silently swallowed into a catch-all variant. This
+//! crate follows suit: [`Tokens::peek`] returns `Option<(Result<T, T::Error>, &str)>`, and the
+//! [`token_parser`] / [`data_variant_parser`] macros treat a lexing failure the same as any
+//! other non-matching token, i.e. as a normal parse error.
+//!
+//! ## `no_std` support
+//!
+//! This crate is `no_std` by default; enable the `std` feature (on by default at the
+//! `logos-nom-bridge` level, but see the note on your `Cargo.toml` below) to pull in
+//! `std`-based trait impls from `nom` and `logos`. There's also an `alloc` feature for
+//! environments that have a global allocator but not the rest of `std`.
+//!
 //! ## Macros
 //!
 //! You can implement [`nom::Parser`] for your token type with the [`token_parser`] macro:
@@ -94,8 +108,8 @@
 //! ```
 //! # #[derive(Clone, Debug, PartialEq, Eq, logos::Logos)]
 //! # enum Token {
-//! #     #[error]
-//! #     Error,
+//! #     #[token("test")]
+//! #     Test,
 //! # }
 //! #
 //! logos_nom_bridge::token_parser!(token: Token);
@@ -109,12 +123,10 @@
 //! #
 //! #[derive(Clone, Debug, PartialEq, Eq, logos::Logos)]
 //! enum Token {
-//!     #[regex(r"-?[0-9]+", |lex| lex.slice().parse())]
+//!     #[regex(r"-?[0-9]+", |lex| lex.slice().parse().ok())]
 //!     Number(i64),
 //!
 //!     // etc.
-//! #   #[error]
-//! #   Error,
 //! }
 //!
 //! logos_nom_bridge::data_variant_parser! {
@@ -123,15 +135,17 @@
 //! }
 //! ```
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
 mod macros;
 
 use core::fmt;
 
 use logos::{Lexer, Logos, Span, SpannedIter};
-use nom::{InputIter, InputLength, InputTake};
+use nom::{Input, Needed};
 
 /// A [`logos::Lexer`] wrapper than can be used as an input for
-/// [nom](https://docs.rs/nom/7.0.0/nom/index.html).
+/// [nom](https://docs.rs/nom/8.0.0/nom/index.html).
 ///
 /// You can find an example in the [module-level docs](..).
 pub struct Tokens<'i, T>
@@ -158,25 +172,37 @@ where
     T: Logos<'i, Source = str> + Clone,
     T::Extras: Default + Clone,
 {
+    /// Creates a new [`Tokens`] value, wrapping a [`logos::Lexer`] over the given input.
     pub fn new(input: &'i str) -> Self {
         Tokens {
             lexer: Lexer::new(input),
         }
     }
 
+    /// The number of bytes that haven't been tokenized yet.
     pub fn len(&self) -> usize {
         self.lexer.source().len() - self.lexer.span().end
     }
 
+    /// Returns `true` if there's no more input left to tokenize.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub fn peek(&self) -> Option<(T, &'i str)> {
+    /// The part of the source that hasn't been tokenized yet.
+    pub fn remainder(&self) -> &'i str {
+        self.lexer.remainder()
+    }
+
+    /// Lexes and returns the next token (and its underlying source slice) without consuming
+    /// it. Returns `None` when there's no input left. The token is wrapped in a `Result`,
+    /// since the next slice of input might not match any token definition.
+    pub fn peek(&self) -> Option<(Result<T, T::Error>, &'i str)> {
         let mut iter = self.lexer.clone().spanned();
         iter.next().map(|(t, span)| (t, &self.lexer.source()[span]))
     }
 
+    /// Consumes and discards the next token, returning the advanced [`Tokens`].
     pub fn advance(mut self) -> Self {
         self.lexer.next();
         self
@@ -206,7 +232,7 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let source = self.lexer.source();
-        let start = self.lexer.span().start;
+        let start = self.lexer.span().end;
         f.debug_tuple("Tokens").field(&&source[start..]).finish()
     }
 }
@@ -223,7 +249,8 @@ where
     }
 }
 
-/// An iterator, that (similarly to [`std::iter::Enumerate`]) produces byte offsets of the tokens.
+/// An iterator, that (similarly to [`core::iter::Enumerate`]) produces byte offsets of the
+/// tokens.
 pub struct IndexIterator<'i, T>
 where
     T: Logos<'i>,
@@ -235,7 +262,7 @@ impl<'i, T> Iterator for IndexIterator<'i, T>
 where
     T: Logos<'i>,
 {
-    type Item = (usize, (T, Span));
+    type Item = (usize, (Result<T, T::Error>, Span));
 
     fn next(&mut self) -> Option<Self::Item> {
         self.logos.next().map(|t| {
@@ -245,25 +272,43 @@ where
     }
 }
 
-impl<'i, T> InputIter for Tokens<'i, T>
+impl<'i, T> Input for Tokens<'i, T>
 where
     T: Logos<'i, Source = str> + Clone,
     T::Extras: Default + Clone,
 {
-    type Item = (T, Span);
+    type Item = (Result<T, T::Error>, Span);
 
-    type Iter = IndexIterator<'i, T>;
+    type Iter = SpannedIter<'i, T>;
 
-    type IterElem = SpannedIter<'i, T>;
+    type IterIndices = IndexIterator<'i, T>;
 
-    fn iter_indices(&self) -> Self::Iter {
-        IndexIterator {
-            logos: self.lexer.clone(),
+    fn input_len(&self) -> usize {
+        self.len()
+    }
+
+    fn take(&self, index: usize) -> Self {
+        Tokens {
+            lexer: Lexer::new(&self.remainder()[..index]),
         }
     }
 
-    fn iter_elements(&self) -> Self::IterElem {
-        self.lexer.clone().spanned()
+    fn take_from(&self, index: usize) -> Self {
+        Tokens {
+            lexer: Lexer::new(&self.remainder()[index..]),
+        }
+    }
+
+    fn take_split(&self, index: usize) -> (Self, Self) {
+        let (prefix, suffix) = self.remainder().split_at(index);
+        (
+            Tokens {
+                lexer: Lexer::new(suffix),
+            },
+            Tokens {
+                lexer: Lexer::new(prefix),
+            },
+        )
     }
 
     fn position<P>(&self, predicate: P) -> Option<usize>
@@ -275,7 +320,17 @@ where
             .map(|(_, span)| span.start)
     }
 
-    fn slice_index(&self, count: usize) -> Result<usize, nom::Needed> {
+    fn iter_elements(&self) -> Self::Iter {
+        self.lexer.clone().spanned()
+    }
+
+    fn iter_indices(&self) -> Self::IterIndices {
+        IndexIterator {
+            logos: self.lexer.clone(),
+        }
+    }
+
+    fn slice_index(&self, count: usize) -> Result<usize, Needed> {
         let mut cnt = 0;
         for (_, span) in self.lexer.clone().spanned() {
             if cnt == count {
@@ -286,40 +341,6 @@ where
         if cnt == count {
             return Ok(self.len());
         }
-        Err(nom::Needed::Unknown)
-    }
-}
-
-impl<'i, T> InputLength for Tokens<'i, T>
-where
-    T: Logos<'i, Source = str> + Clone,
-    T::Extras: Default + Clone,
-{
-    fn input_len(&self) -> usize {
-        self.len()
-    }
-}
-
-impl<'i, T> InputTake for Tokens<'i, T>
-where
-    T: Logos<'i, Source = str>,
-    T::Extras: Default,
-{
-    fn take(&self, count: usize) -> Self {
-        Tokens {
-            lexer: Lexer::new(&self.lexer.source()[..count]),
-        }
-    }
-
-    fn take_split(&self, count: usize) -> (Self, Self) {
-        let (a, b) = self.lexer.source().split_at(count);
-        (
-            Tokens {
-                lexer: Lexer::new(a),
-            },
-            Tokens {
-                lexer: Lexer::new(b),
-            },
-        )
+        Err(Needed::Unknown)
     }
 }
